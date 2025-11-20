@@ -5,10 +5,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use redis::{AsyncCommands, RedisError};
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgListener, FromRow, PgPool, Postgres};
+use sqlx::{postgres::PgListener, FromRow, PgPool};
 
 #[derive(Serialize)]
 pub struct StatusResponse {
@@ -73,6 +73,11 @@ impl IntoResponse for AppError {
 }
 
 pub fn create_router(state: AppState) -> Router {
+    let worker_pool = state.db.clone();
+    let worker_redis = state.redis_c.clone();
+    tokio::spawn(async move {
+        cache_updater(worker_pool, worker_redis).await;
+    });
     Router::new()
         .route("/", get(root_handler))
         .route("/tickets", post(create_ticket).get(get_tickets))
@@ -95,6 +100,8 @@ pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedCon
                 if let Some(id) = v.get("id").and_then(|id| id.as_i64()) {
                     let cache_key = format!("ticket:{}", id);
 
+                    println!("received payload: {}", payload);
+
                     if v.get("overflow").is_some() {
                         // if "overflow" fetch from db
                         let ticket =
@@ -105,26 +112,18 @@ pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedCon
 
                         if let Ok(t) = ticket {
                             if let Ok(json) = serde_json::to_string(&t) {
-                                let r_err = redis_c
-                                    .set_ex::<&std::string::String, &str, u64>(
-                                        &cache_key, &json, 60,
-                                    )
-                                    .await
-                                    .is_err();
-                                if r_err {
-                                    println!("failed to update cache for id:{}", id)
+                                let res: Result<bool, redis::RedisError> =
+                                    redis_c.set_ex(&cache_key, &json, 60).await;
+                                if let Err(res) = res {
+                                    eprintln!("failed to update redis {}", res);
                                 }
                             }
                         }
                     } else {
-                        let r_err = redis_c
-                            .set_ex::<&std::string::String, &str, u64>(&cache_key, payload, 60)
-                            .await
-                            .is_err();
-                        if r_err {
-                            if r_err {
-                                println!("failed to update cache for id:{}", id)
-                            }
+                        let res: Result<bool, redis::RedisError> =
+                            redis_c.set_ex(&cache_key, payload, 60).await;
+                        if let Err(res) = res {
+                            eprintln!("failed to update redis {}", res);
                         }
                     }
                 }
@@ -133,10 +132,6 @@ pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedCon
         }
     }
 }
-
-// ==========================================
-// 6. Handlers
-// ==========================================
 
 async fn root_handler() -> Json<StatusResponse> {
     Json(StatusResponse {
@@ -177,9 +172,12 @@ async fn get_ticket(
     // 1. Try Cache
     let cached: Option<String> = redis_c.get(&cache_key).await?;
     if let Some(json_str) = cached {
+        println!("found cached");
         let ticket: TicketRow = serde_json::from_str(&json_str).unwrap();
         return Ok(Json(ticket));
     }
+
+    println!("querying db");
 
     // 2. Try DB
     let ticket = sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets WHERE id = $1")

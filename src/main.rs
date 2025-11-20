@@ -25,14 +25,7 @@ async fn main() {
     let redis_conn = redis_client
         .get_multiplexed_async_connection()
         .await
-        .unwrap();
-
-    // Spawn Background Worker
-    let worker_pool = db.clone();
-    let worker_redis = redis_conn.clone();
-    tokio::spawn(async move {
-        cache_updater(worker_pool, worker_redis).await;
-    });
+        .unwrap();    
 
     // Start Server
     let state = AppState {

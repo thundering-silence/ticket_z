@@ -19,7 +19,7 @@ BEGIN
   -- SAFETY CHECK: Postgres NOTIFY has a hard limit of 8000 bytes.
   -- If the payload is too big, we send a minimal JSON with an 'overflow' flag.
   IF octet_length(payload) >= 8000 THEN
-    payload := json_build_object(
+    payload = json_build_object(
       'id', NEW.id, 
       'overflow', true
     )::text;

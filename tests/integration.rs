@@ -6,10 +6,8 @@ use testcontainers_modules::{
     redis::Redis,
     testcontainers::{runners::AsyncRunner, ContainerAsync},
 };
-use ticket_z::AppState;
-use tokio::net::TcpListener; // You might need to make AppState 'pub' in main.rs or lib.rs
-                             // Note: To make this work, you usually move AppState and your routes
-                             // into a 'lib.rs' so both 'main.rs' and 'tests/' can import them.
+use ticket_z::{cache_updater, AppState};
+use tokio::net::TcpListener;
 
 struct TestContext {
     db_pool: PgPool,
@@ -20,7 +18,6 @@ struct TestContext {
 }
 
 async fn setup() -> TestContext {
-    // 1. Start Postgres
     let postgres_container = Postgres::default().start().await.unwrap();
     let db_host = postgres_container.get_host().await.unwrap();
     let db_port = postgres_container.get_host_port_ipv4(5432).await.unwrap();
@@ -30,22 +27,18 @@ async fn setup() -> TestContext {
         db_host, db_port
     );
 
-    // 2. Start Redis
     let redis_container = Redis::default().start().await.unwrap();
     let redis_host = redis_container.get_host().await.unwrap();
     let redis_port = redis_container.get_host_port_ipv4(6379).await.unwrap();
     let redis_url = format!("redis://{}:{}/", redis_host, redis_port);
 
-    // 3. Connect and Migrate
     let pool = PgPoolOptions::new().connect(&db_url).await.unwrap();
 
-    // Run migrations on the fresh container
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
         .expect("Failed to migrate test DB");
 
-    // 4. Setup Redis Client
     let client = redis::Client::open(redis_url).unwrap();
 
     TestContext {
@@ -72,14 +65,11 @@ async fn test_create_and_get_ticket() {
         redis_c: redis_conn,
     };
 
-    // 3. Start the Axum Server on a Random Port
-    // "0" means "OS, please pick a free port for me"
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let address = format!("http://127.0.0.1:{}", port);
 
-    // Spawn server in background so it doesn't block the test
-    let app = ticket_z::create_router(state); // Assuming you extracted router logic
+    let app = ticket_z::create_router(state);
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -102,7 +92,6 @@ async fn test_create_and_get_ticket() {
     let created_ticket: serde_json::Value = response.json().await.unwrap();
     let id = created_ticket.get("id").unwrap().as_i64().unwrap();
 
-    // TEST B: Fetch it (This tests DB Read + potentially Redis Cache logic)
     let response = client
         .get(format!("{}/tickets/{}", address, id))
         .send()
@@ -116,36 +105,31 @@ async fn test_create_and_get_ticket() {
 
 #[tokio::test]
 async fn test_update_and_get_ticket() {
-    // 1. Spin up infrastructure
     let ctx = setup().await;
 
-    // 2. Create App State
     let redis_conn = ctx
         .redis_client
         .get_multiplexed_async_connection()
         .await
         .unwrap();
+
+    let worker_redis = redis_conn.clone();
     let state = AppState {
         db: ctx.db_pool.clone(),
         redis_c: redis_conn,
     };
 
-    // 3. Start the Axum Server on a Random Port
-    // "0" means "OS, please pick a free port for me"
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let address = format!("http://127.0.0.1:{}", port);
 
-    // Spawn server in background so it doesn't block the test
     let app = ticket_z::create_router(state); // Assuming you extracted router logic
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
 
-    // 4. The Client (Reqwest)
     let client = reqwest::Client::new();
 
-    // TEST A: Create a Ticket
     let response = client
         .post(format!("{}/tickets", address))
         .json(&serde_json::json!({
@@ -159,7 +143,6 @@ async fn test_update_and_get_ticket() {
     let created_ticket: serde_json::Value = response.json().await.unwrap();
     let id = created_ticket.get("id").unwrap().as_i64().unwrap();
 
-    // TEST B: Fetch it (This tests DB Read + potentially Redis Cache logic)
     let response = client
         .get(format!("{}/tickets/{}", address, id))
         .send()
@@ -198,7 +181,7 @@ async fn test_update_and_get_ticket() {
     assert_eq!(fetched_ticket["title"], "updated title");
     assert_eq!(fetched_ticket["description"], "updated description");
 
-    sleep(Duration::new(2, 0));
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     let response = client
         .get(format!("{}/tickets/{}", address, id))
