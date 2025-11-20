@@ -1,0 +1,39 @@
+[package]
+name = "ticket_z"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# custom erros
+thiserror = "1"
+
+# The Web Framework
+axum = "0.7"
+
+# dotenv
+dotenv = "0.15"
+
+# The Async Runtime (macros feature allows usage of #[tokio::main])
+tokio = { version = "1", features = ["full"] }
+
+# Serialization/Deserialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# runtime-tokio: Use the tokio runtime
+# tls-native-tls: Needed for secure connections (production)
+# postgres: We are using Postgres
+sqlx = { version = "0.7", features = ["runtime-tokio", "tls-native-tls", "postgres"] }
+
+# redis with tokio compatibiltiy
+redis = { version = "0.24", features = ["tokio-comp"] }
+
+[dev-dependencies]
+# The core testing library
+testcontainers = "0.23"
+# Pre-built modules for Postgres/Redis so we don't have to config ports manually
+testcontainers-modules = { version = "0.10", features = ["postgres", "redis"] }
+# HTTP Client to test the API
+reqwest = { version = "0.11", features = ["json"] }
+# To assert results nicely
+serde_json = "1"

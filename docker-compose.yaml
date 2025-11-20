@@ -1,0 +1,63 @@
+version: '3.8'
+
+services:
+  # 1. The Application
+  api:
+    build: .
+    container_name: ticket_z_api
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    environment:
+      # NOTE: 'db' and 'cache' here refer to the service names below
+      - DATABASE_URL=postgres://postgres:password@db:5432/ticket_z
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=password
+      - DB_NAME=ticket_z
+      # Update your main.rs to use REDIS_URL if you haven't already, 
+      # or construct the string like you did for Postgres
+      - REDIS_HOST=redis://cache:6379
+      - RUST_LOG=info
+
+  # 2. Postgres
+  db:
+    image: postgres:17-alpine
+    container_name: ticket_z_db
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ticket_z
+    ports:
+      - "5432:5432" # Exposed so you can inspect it with DBeaver/pgAdmin
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      # Optional: Mount your init.sql to run automatically on first start
+      - ./migrations/20240101000001_setup.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 3. Redis
+  cache:
+    image: redis:7-alpine
+    container_name: ticket_z_redis
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_data:
