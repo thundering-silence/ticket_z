@@ -2,7 +2,7 @@ use dotenv::dotenv;
 use sqlx::PgPool;
 use std::env;
 use std::net::SocketAddr;
-use ticket_z::{cache_updater, create_router, AppState};
+use ticket_z::{start_api, start_cache_updater, AppState};
 
 #[tokio::main]
 async fn main() {
@@ -25,7 +25,7 @@ async fn main() {
     let redis_conn = redis_client
         .get_multiplexed_async_connection()
         .await
-        .unwrap();    
+        .unwrap();
 
     // Start Server
     let state = AppState {
@@ -33,39 +33,8 @@ async fn main() {
         redis_c: redis_conn,
     };
 
-    let app = create_router(state);
-
-    // Use 0.0.0.0 for Docker compatibility
+    start_cache_updater(state.clone());
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
-    println!(">> Server listening on {}", addr);
-
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .unwrap();
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    start_api(listener, state).await;
 }

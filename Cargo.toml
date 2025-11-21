@@ -8,7 +8,7 @@ edition = "2021"
 thiserror = "1"
 
 # The Web Framework
-axum = "0.7"
+axum = "0.8.7"
 
 # dotenv
 dotenv = "0.15"
@@ -27,6 +27,12 @@ sqlx = { version = "0.7", features = ["runtime-tokio", "tls-native-tls", "postgr
 
 # redis with tokio compatibiltiy
 redis = { version = "0.24", features = ["tokio-comp"] }
+
+tower = { version = "0.5.1", features = ["full"] }
+tower-http = {version = "0.6.6", features = ["full"]}
+bcrypt = "0.17.1"
+tower-cookies = {version = "0.11.0", features = ["signed", "private"]}
+jsonwebtoken = {version = "10.2.0", features = ["aws_lc_rs"]}
 
 [dev-dependencies]
 # The core testing library

@@ -1,14 +1,29 @@
+use std::{
+    env,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Request, State},
+    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode},
+    middleware::{from_fn, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use bcrypt::DEFAULT_COST;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgListener, FromRow, PgPool};
+use sqlx::{postgres::PgListener, Error, FromRow, PgPool};
+use tokio::net::TcpListener;
+use tower_http::{
+    catch_panic::CatchPanicLayer,
+    compression::CompressionLayer,
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 
 #[derive(Serialize)]
 pub struct StatusResponse {
@@ -35,6 +50,19 @@ pub struct TicketUpdate {
     pub description: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct User {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(FromRow)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
@@ -50,6 +78,12 @@ pub enum AppError {
     #[error("Cache Error: {0}")]
     Redis(#[from] redis::RedisError),
 
+    #[error("JWT Error: {0}")]
+    JWTError(#[from] jsonwebtoken::errors::Error),
+
+    #[error("Header Error: {0}")]
+    Headers(#[from] axum::http::header::InvalidHeaderValue),
+
     #[error("Ticket not found with ID: {0}")]
     NotFound(i64),
 }
@@ -60,6 +94,8 @@ impl IntoResponse for AppError {
         let (status, error_message) = match &self {
             AppError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal System Error"),
             AppError::Redis(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Cache Error"),
+            AppError::JWTError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal System Error"),
+            AppError::Headers(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal System Error"),
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, "Ticket Not Found"),
         };
 
@@ -72,17 +108,105 @@ impl IntoResponse for AppError {
     }
 }
 
-pub fn create_router(state: AppState) -> Router {
-    let worker_pool = state.db.clone();
-    let worker_redis = state.redis_c.clone();
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct Claims {
+    sub: String,
+    exp: u64,
+}
+
+async fn auth_middleware(
+    mut headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let t = headers.get(AUTHORIZATION);
+    if let Some(t) = t {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_required_spec_claims(&["exp", "sub"]);
+        let decoded = decode::<Claims>(
+            t,
+            &DecodingKey::from_secret(env::var("JWT_KEY").unwrap().as_ref()),
+            &validation,
+        );
+        if let Ok(decoded) = decoded {
+            let now: std::time::Duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            if decoded.claims.exp < now.as_secs() {
+                headers.remove(AUTHORIZATION);
+                Err(StatusCode::UNAUTHORIZED)
+            } else {
+                Ok(next.run(req).await)
+            }
+        } else {
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn public_router() -> Router<AppState> {
+    Router::new()
+        .route("/", get(root_handler))
+        .route("/auth/login", post(login_handler))
+}
+
+fn private_router() -> Router<AppState> {
+    Router::new()
+        .route("/auth/logout", get(logout_handler))
+        .route("/tickets", post(create_ticket).get(get_tickets))
+        .route("/tickets/:id", get(get_ticket).patch(update_ticket))
+        .layer(from_fn(auth_middleware))
+}
+
+/*
+cache updater is a background task that updates redis based on notifications from the db
+*/
+pub fn start_cache_updater(state: AppState) {
+    let worker_pool = state.db;
+    let worker_redis = state.redis_c;
     tokio::spawn(async move {
         cache_updater(worker_pool, worker_redis).await;
     });
-    Router::new()
-        .route("/", get(root_handler))
-        .route("/tickets", post(create_ticket).get(get_tickets))
-        .route("/tickets/:id", get(get_ticket).patch(update_ticket))
-        .with_state(state)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install signal handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+pub async fn start_api(listener: TcpListener, state: AppState) -> () {
+    let _ = axum::serve(
+        listener,
+        public_router()
+            .merge(private_router())
+            .layer(CompressionLayer::new().gzip(true))
+            .layer(CorsLayer::new().allow_origin(AllowOrigin::any()))
+            .layer(CatchPanicLayer::new())
+            .layer(TraceLayer::new_for_http())
+            .with_state(state),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .unwrap();
 }
 
 pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedConnection) {
@@ -215,4 +339,51 @@ async fn update_ticket(
         Some(t) => Ok(Json(t)),
         None => Err(AppError::NotFound(id)),
     }
+}
+
+async fn login_handler(
+    mut headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(creds): Json<User>,
+) -> Result<Json<bool>, AppError> {
+    let hash = bcrypt::hash(&creds.password, DEFAULT_COST).unwrap();
+    let query = "SELECT * FROM users WHERE username = $1 AND password = $2";
+    let res = sqlx::query_as::<_, UserRow>(query)
+        .bind(&creds.username)
+        .bind(hash)
+        .fetch_one(&state.db)
+        .await;
+
+    match res {
+        Ok(_) => {
+            // set header
+            let token = encode(
+                &Header::default(),
+                &Claims {
+                    sub: creds.username,
+                    exp: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        + 86400, // a day
+                },
+                &EncodingKey::from_secret(env::var("JWT_KEY").unwrap().as_ref()),
+            )?;
+            let header_value = HeaderValue::from_str(token.as_str())?;
+            headers.append(AUTHORIZATION, header_value);
+            Ok(Json(true))
+        }
+        Err(e) => {
+            if matches!(Error::RowNotFound, e) {
+                Ok(Json(false))
+            } else {
+                Err(AppError::Database(e))
+            }
+        }
+    }
+}
+
+async fn logout_handler(mut headers: HeaderMap) -> Result<Json<bool>, AppError> {
+    headers.remove(AUTHORIZATION);
+    Ok(Json(true))
 }

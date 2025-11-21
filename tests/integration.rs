@@ -1,4 +1,4 @@
-use std::{thread::sleep, time::Duration};
+use std::time::Duration;
 
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use testcontainers_modules::{
@@ -6,7 +6,7 @@ use testcontainers_modules::{
     redis::Redis,
     testcontainers::{runners::AsyncRunner, ContainerAsync},
 };
-use ticket_z::{cache_updater, AppState};
+use ticket_z::AppState;
 use tokio::net::TcpListener;
 
 struct TestContext {
@@ -69,9 +69,9 @@ async fn test_create_and_get_ticket() {
     let port = listener.local_addr().unwrap().port();
     let address = format!("http://127.0.0.1:{}", port);
 
-    let app = ticket_z::create_router(state);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        ticket_z::start_cache_updater(state.clone());
+        ticket_z::start_api(listener, state).await;
     });
 
     // 4. The Client (Reqwest)
@@ -113,7 +113,6 @@ async fn test_update_and_get_ticket() {
         .await
         .unwrap();
 
-    let worker_redis = redis_conn.clone();
     let state = AppState {
         db: ctx.db_pool.clone(),
         redis_c: redis_conn,
@@ -123,9 +122,9 @@ async fn test_update_and_get_ticket() {
     let port = listener.local_addr().unwrap().port();
     let address = format!("http://127.0.0.1:{}", port);
 
-    let app = ticket_z::create_router(state); // Assuming you extracted router logic
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        ticket_z::start_cache_updater(state.clone());
+        ticket_z::start_api(listener, state).await;
     });
 
     let client = reqwest::Client::new();
