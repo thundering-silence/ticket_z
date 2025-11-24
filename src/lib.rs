@@ -1,22 +1,22 @@
 use std::{
-    env,
+    str,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    extract::{Path, Request, State},
-    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode},
-    middleware::{from_fn, Next},
+    extract::{FromRequestParts, Path, State},
+    http::{header::AUTHORIZATION, request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+    routing::{get, patch, post},
+    Extension, Json, RequestPartsExt, Router,
 };
 use bcrypt::DEFAULT_COST;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use rand::Rng;
 use redis::AsyncCommands;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgListener, Error, FromRow, PgPool};
+use sqlx::{postgres::PgListener, FromRow, PgPool};
 use tokio::net::TcpListener;
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -42,6 +42,7 @@ pub struct TicketRow {
     pub id: i64,
     pub title: String,
     pub description: String,
+    pub owner_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -56,11 +57,12 @@ pub struct User {
     pub password: String,
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, Serialize)]
 pub struct UserRow {
     pub id: i64,
     pub username: String,
     pub password: String,
+    pub salt: String,
 }
 
 #[derive(Clone)]
@@ -68,6 +70,8 @@ pub struct AppState {
     pub db: PgPool,
     // We use the multiplexed connection which is clone-friendly
     pub redis_c: redis::aio::MultiplexedConnection,
+    // jwt secret
+    pub jwt_secret: String,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -86,6 +90,9 @@ pub enum AppError {
 
     #[error("Ticket not found with ID: {0}")]
     NotFound(i64),
+
+    #[error("Bad Request")]
+    BadRequest(),
 }
 
 // Magic: Convert our Enum into an Axum Response
@@ -97,6 +104,7 @@ impl IntoResponse for AppError {
             AppError::JWTError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal System Error"),
             AppError::Headers(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal System Error"),
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, "Ticket Not Found"),
+            AppError::BadRequest() => (StatusCode::BAD_REQUEST, "Bad Request"),
         };
 
         let body = Json(json!({
@@ -110,37 +118,67 @@ impl IntoResponse for AppError {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct Claims {
-    sub: String,
+    sub: i64,
+    name: String,
     exp: u64,
 }
 
-async fn auth_middleware(
-    mut headers: HeaderMap,
-    req: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let t = headers.get(AUTHORIZATION);
-    if let Some(t) = t {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_required_spec_claims(&["exp", "sub"]);
-        let decoded = decode::<Claims>(
-            t,
-            &DecodingKey::from_secret(env::var("JWT_KEY").unwrap().as_ref()),
-            &validation,
-        );
-        if let Ok(decoded) = decoded {
-            let now: std::time::Duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-            if decoded.claims.exp < now.as_secs() {
-                headers.remove(AUTHORIZATION);
-                Err(StatusCode::UNAUTHORIZED)
-            } else {
-                Ok(next.run(req).await)
+#[derive(Clone, Debug)]
+pub struct CurrentUser {
+    pub id: i64,
+    pub username: String,
+}
+
+pub struct AuthenticatedUser(CurrentUser);
+
+impl<S> FromRequestParts<S> for AuthenticatedUser
+where
+    S: Send + Sync,
+{
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let Extension(state) = parts.extract::<Extension<AppState>>().await.unwrap();
+
+        if !parts.headers.contains_key(AUTHORIZATION) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+
+        let auth_header = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|x| x.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+
+        if let Some(auth_header) = auth_header {
+            let validation = Validation::new(Algorithm::HS256);
+            let decoded = decode::<Claims>(
+                auth_header,
+                &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
+                &validation,
+            );
+            match decoded {
+                Ok(token) => {
+                    let now: std::time::Duration =
+                        SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    if token.claims.exp < now.as_secs() {
+                        parts.headers.remove(AUTHORIZATION);
+                        Err(StatusCode::UNAUTHORIZED)
+                    } else {
+                        Ok(Self(CurrentUser {
+                            id: token.claims.sub,
+                            username: token.claims.name,
+                        }))
+                    }
+                }
+                Err(e) => {
+                    eprintln!(">> error decoding jwt {}", e);
+                    Err(StatusCode::INTERNAL_SERVER_ERROR)
+                }
             }
         } else {
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(StatusCode::UNAUTHORIZED)
         }
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
     }
 }
 
@@ -148,14 +186,17 @@ fn public_router() -> Router<AppState> {
     Router::new()
         .route("/", get(root_handler))
         .route("/auth/login", post(login_handler))
+        .route("/users", post(create_user))
+        .route("/tickets", get(get_tickets))
+        .route("/tickets/{id}", get(get_ticket))
 }
 
-fn private_router() -> Router<AppState> {
+fn private_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/auth/logout", get(logout_handler))
-        .route("/tickets", post(create_ticket).get(get_tickets))
-        .route("/tickets/:id", get(get_ticket).patch(update_ticket))
-        .layer(from_fn(auth_middleware))
+        .route("/tickets", post(create_ticket))
+        .route("/tickets/{id}", patch(update_ticket))
+        .layer(Extension(state))
 }
 
 /*
@@ -193,20 +234,21 @@ async fn shutdown_signal() {
     }
 }
 
+pub fn make_router(state: AppState) -> Router {
+    public_router()
+        .merge(private_router(state.clone()))
+        .layer(CompressionLayer::new().gzip(true))
+        .layer(CorsLayer::new().allow_origin(AllowOrigin::any()))
+        .layer(CatchPanicLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
 pub async fn start_api(listener: TcpListener, state: AppState) -> () {
-    let _ = axum::serve(
-        listener,
-        public_router()
-            .merge(private_router())
-            .layer(CompressionLayer::new().gzip(true))
-            .layer(CorsLayer::new().allow_origin(AllowOrigin::any()))
-            .layer(CatchPanicLayer::new())
-            .layer(TraceLayer::new_for_http())
-            .with_state(state),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .unwrap();
+    let _ = axum::serve(listener, make_router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .unwrap();
 }
 
 pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedConnection) {
@@ -265,22 +307,28 @@ async fn root_handler() -> Json<StatusResponse> {
 }
 
 async fn create_ticket(
+    AuthenticatedUser(user): AuthenticatedUser,
     State(state): State<AppState>,
     Json(ticket): Json<Ticket>,
 ) -> Result<Json<TicketRow>, AppError> {
     let result = sqlx::query_as::<_, TicketRow>(
-        "INSERT INTO tickets (title, description) VALUES ($1, $2) RETURNING id, title, description",
+        "INSERT INTO tickets (title, description, owner_id) VALUES ($1, $2, $3) RETURNING *",
     )
     .bind(&ticket.title)
     .bind(&ticket.description)
+    .bind(user.id)
     .fetch_one(&state.db)
     .await?;
 
     Ok(Json(result))
 }
 
-async fn get_tickets(State(state): State<AppState>) -> Result<Json<Vec<TicketRow>>, AppError> {
-    let tickets = sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets")
+async fn get_tickets(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+) -> Result<Json<Vec<TicketRow>>, AppError> {
+    let tickets = sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets WHERE owner_id = $1")
+        .bind(user.id)
         .fetch_all(&state.db)
         .await?;
     Ok(Json(tickets))
@@ -324,12 +372,14 @@ async fn get_ticket(
 async fn update_ticket(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    AuthenticatedUser(user): AuthenticatedUser,
     Json(ticket): Json<TicketUpdate>,
 ) -> Result<Json<TicketRow>, AppError> {
-    let query = "UPDATE tickets SET title = COALESCE($2, title), description = COALESCE($3, description) WHERE id = $1 RETURNING id, title, description";
+    let query = "UPDATE tickets SET title = COALESCE($3, title), description = COALESCE($4, description) WHERE id = $1 AND owner_id = $2 RETURNING *";
 
     let result = sqlx::query_as::<_, TicketRow>(query)
         .bind(id)
+        .bind(user.id)
         .bind(&ticket.title)
         .bind(&ticket.description)
         .fetch_optional(&state.db)
@@ -341,46 +391,57 @@ async fn update_ticket(
     }
 }
 
+async fn create_user(
+    State(state): State<AppState>,
+    Json(user): Json<User>,
+) -> Result<Json<UserRow>, AppError> {
+    let salt = rand::rng().random();
+    let hash = bcrypt::hash_with_salt(&user.password, DEFAULT_COST, salt).unwrap();
+    println!(">> username: {}, pwd: {}", user.username, hash);
+    let result = sqlx::query_as::<_, UserRow>(
+        "INSERT INTO users (username, password, salt) VALUES ($1, $2, $3) RETURNING *",
+    )
+    .bind(&user.username)
+    .bind(hash.to_string())
+    .bind(hash.get_salt())
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(Json(result))
+}
+
 async fn login_handler(
     mut headers: HeaderMap,
     State(state): State<AppState>,
     Json(creds): Json<User>,
-) -> Result<Json<bool>, AppError> {
-    let hash = bcrypt::hash(&creds.password, DEFAULT_COST).unwrap();
-    let query = "SELECT * FROM users WHERE username = $1 AND password = $2";
+) -> Result<Json<String>, AppError> {
+    let query = "SELECT * FROM users WHERE username = $1";
     let res = sqlx::query_as::<_, UserRow>(query)
         .bind(&creds.username)
-        .bind(hash)
         .fetch_one(&state.db)
-        .await;
+        .await?;
 
-    match res {
-        Ok(_) => {
-            // set header
-            let token = encode(
-                &Header::default(),
-                &Claims {
-                    sub: creds.username,
-                    exp: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
-                        + 86400, // a day
-                },
-                &EncodingKey::from_secret(env::var("JWT_KEY").unwrap().as_ref()),
-            )?;
-            let header_value = HeaderValue::from_str(token.as_str())?;
-            headers.append(AUTHORIZATION, header_value);
-            Ok(Json(true))
-        }
-        Err(e) => {
-            if matches!(Error::RowNotFound, e) {
-                Ok(Json(false))
-            } else {
-                Err(AppError::Database(e))
-            }
-        }
+    let hash = bcrypt::verify(creds.password, &res.password);
+    if let Err(_hash) = hash {
+        return Err(AppError::BadRequest());
     }
+    // set header
+    let token = encode(
+        &Header::default(),
+        &Claims {
+            sub: res.id,
+            name: creds.username,
+            exp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 86400, // a day
+        },
+        &EncodingKey::from_secret(&state.jwt_secret.as_bytes()),
+    )?;
+    let header_value = HeaderValue::from_str(token.as_str())?;
+    headers.append(AUTHORIZATION, header_value);
+    Ok(Json(token))
 }
 
 async fn logout_handler(mut headers: HeaderMap) -> Result<Json<bool>, AppError> {

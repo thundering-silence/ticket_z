@@ -2,13 +2,15 @@
 CREATE TABLE IF NOT EXISTS users (
     id BIGSERIAL PRIMARY KEY,
     username VARCHAR(255) NOT NULL,
-    password VARCHAR(255) NOT NULL
+    password VARCHAR(255) NOT NULL,
+    salt VARCHAR(32) NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tickets (
     id BIGSERIAL PRIMARY KEY,
     title VARCHAR(255) NOT NULL,
-    description TEXT NOT NULL
+    description TEXT NOT NULL,
+    owner_id BIGSERIAL REFERENCES users(id)
 );
 
 CREATE OR REPLACE FUNCTION notify_ticket_changes()

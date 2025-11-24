@@ -31,6 +31,7 @@ async fn main() {
     let state = AppState {
         db,
         redis_c: redis_conn,
+        jwt_secret: env::var("JWT_SECRET").unwrap(),
     };
 
     start_cache_updater(state.clone());

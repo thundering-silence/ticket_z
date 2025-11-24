@@ -24,6 +24,8 @@ services:
       # or construct the string like you did for Postgres
       - REDIS_HOST=redis://cache:6379
       - RUST_LOG=info
+      # jwt
+      - JWT_SECRET=test
 
   # 2. Postgres
   db:

@@ -33,6 +33,7 @@ tower-http = {version = "0.6.6", features = ["full"]}
 bcrypt = "0.17.1"
 tower-cookies = {version = "0.11.0", features = ["signed", "private"]}
 jsonwebtoken = {version = "10.2.0", features = ["aws_lc_rs"]}
+rand = "0.9.2"
 
 [dev-dependencies]
 # The core testing library
@@ -43,3 +44,4 @@ testcontainers-modules = { version = "0.10", features = ["postgres", "redis"] }
 reqwest = { version = "0.11", features = ["json"] }
 # To assert results nicely
 serde_json = "1"
+axum-test = "18.3.0"
