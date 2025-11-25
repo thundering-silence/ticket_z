@@ -49,7 +49,102 @@ async fn setup() -> TestContext {
 }
 
 #[tokio::test]
-async fn test_create_and_get_ticket() {
+async fn test_create_and_login_ok() {
+    // 1. Spin up infrastructure
+    let ctx = setup().await;
+
+    // 2. Create App State
+    let redis_conn = ctx
+        .redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let state = AppState {
+        db: ctx.db_pool.clone(),
+        redis_c: redis_conn,
+        jwt_secret: "test-secret".to_string(),
+    };
+
+    let cloned_state = state.clone();
+
+    tokio::spawn(async move {
+        ticket_z::start_cache_updater(cloned_state);
+    });
+
+    let app = ticket_z::make_router(state);
+    let server = TestServer::new(app).unwrap();
+
+    let mut response = server
+        .post(&"/users")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "password"
+        }))
+        .await;
+
+    response.assert_status(StatusCode::OK);
+
+    response = server
+        .post(&"/auth/login")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "password"
+        }))
+        .await;
+
+    response.assert_status_ok();
+    assert!(response.json::<String>().is_empty() == false);
+}
+
+#[tokio::test]
+async fn test_create_and_login_fail() {
+    // 1. Spin up infrastructure
+    let ctx = setup().await;
+
+    // 2. Create App State
+    let redis_conn = ctx
+        .redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let state = AppState {
+        db: ctx.db_pool.clone(),
+        redis_c: redis_conn,
+        jwt_secret: "test-secret".to_string(),
+    };
+
+    let cloned_state = state.clone();
+
+    tokio::spawn(async move {
+        ticket_z::start_cache_updater(cloned_state);
+    });
+
+    let app = ticket_z::make_router(state);
+    let server = TestServer::new(app).unwrap();
+
+    let mut response = server
+        .post(&"/users")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "password"
+        }))
+        .await;
+
+    response.assert_status(StatusCode::OK);
+
+    response = server
+        .post(&"/auth/login")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "mfenflkenf"
+        }))
+        .await;
+
+    response.assert_status_bad_request();
+}
+
+#[tokio::test]
+async fn test_create_and_get_ticket_ok() {
     // 1. Spin up infrastructure
     let ctx = setup().await;
 
@@ -98,7 +193,6 @@ async fn test_create_and_get_ticket() {
 
     println!("{}", token);
 
-    // TEST A: Create a Ticket
     response = server
         .post(&"/tickets")
         .add_header(AUTHORIZATION, format!("Bearer {}", token))
@@ -122,6 +216,66 @@ async fn test_create_and_get_ticket() {
 
     let fetched_ticket: serde_json::Value = response.json();
     assert_eq!(fetched_ticket["title"], "Integration Test");
+}
+
+#[tokio::test]
+async fn test_create_and_get_ticket_unauth() {
+    // 1. Spin up infrastructure
+    let ctx = setup().await;
+
+    // 2. Create App State
+    let redis_conn = ctx
+        .redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let state = AppState {
+        db: ctx.db_pool.clone(),
+        redis_c: redis_conn,
+        jwt_secret: "test-secret".to_string(),
+    };
+
+    let cloned_state = state.clone();
+
+    tokio::spawn(async move {
+        ticket_z::start_cache_updater(cloned_state);
+    });
+
+    let app = ticket_z::make_router(state);
+    let server = TestServer::new(app).unwrap();
+
+    let mut response = server
+        .post(&"/users")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "password"
+        }))
+        .await;
+
+    response.assert_status(StatusCode::OK);
+
+    response = server
+        .post(&"/auth/login")
+        .json(&serde_json::json!({
+            "username": "me@example.com",
+            "password": "password"
+        }))
+        .await;
+
+    response.assert_status(StatusCode::OK);
+    // inspect headers
+    let token: String = response.json();
+
+    println!("{}", token);
+
+    response = server
+        .post(&"/tickets")
+        .json(&serde_json::json!({
+            "title": "Integration Test",
+            "description": "Testing with Docker"
+        }))
+        .await;
+    response.assert_status(StatusCode::UNAUTHORIZED);
 }
 
 // #[tokio::test]

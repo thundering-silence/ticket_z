@@ -12,9 +12,8 @@ use axum::{
 };
 use bcrypt::DEFAULT_COST;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rand::Rng;
 use redis::AsyncCommands;
-use serde::{de, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgListener, FromRow, PgPool};
 use tokio::net::TcpListener;
@@ -62,7 +61,6 @@ pub struct UserRow {
     pub id: i64,
     pub username: String,
     pub password: String,
-    pub salt: String,
 }
 
 #[derive(Clone)]
@@ -395,15 +393,13 @@ async fn create_user(
     State(state): State<AppState>,
     Json(user): Json<User>,
 ) -> Result<Json<UserRow>, AppError> {
-    let salt = rand::rng().random();
-    let hash = bcrypt::hash_with_salt(&user.password, DEFAULT_COST, salt).unwrap();
+    let hash = bcrypt::hash(&user.password, DEFAULT_COST).unwrap();
     println!(">> username: {}, pwd: {}", user.username, hash);
     let result = sqlx::query_as::<_, UserRow>(
-        "INSERT INTO users (username, password, salt) VALUES ($1, $2, $3) RETURNING *",
+        "INSERT INTO users (username, password) VALUES ($1, $2) RETURNING *",
     )
     .bind(&user.username)
     .bind(hash.to_string())
-    .bind(hash.get_salt())
     .fetch_one(&state.db)
     .await?;
 
@@ -420,10 +416,17 @@ async fn login_handler(
         .bind(&creds.username)
         .fetch_one(&state.db)
         .await?;
-
-    let hash = bcrypt::verify(creds.password, &res.password);
-    if let Err(_hash) = hash {
-        return Err(AppError::BadRequest());
+    let ye = bcrypt::verify(creds.password, &res.password);
+    match ye {
+        Ok(is_verified) => {
+            if !is_verified {
+                return Err(AppError::BadRequest());
+            }
+        }
+        Err(e) => {
+            eprint!("bcrypt error {}", e);
+            return Err(AppError::BadRequest());
+        }
     }
     // set header
     let token = encode(
