@@ -1,3 +1,5 @@
+use std::{thread::sleep, time::Duration};
+
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum_test::TestServer;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -6,7 +8,7 @@ use testcontainers_modules::{
     redis::Redis,
     testcontainers::{runners::AsyncRunner, ContainerAsync},
 };
-use ticket_z::AppState;
+use ticket_z::{AppState, TicketRow};
 
 struct TestContext {
     db_pool: PgPool,
@@ -50,10 +52,8 @@ async fn setup() -> TestContext {
 
 #[tokio::test]
 async fn test_create_and_login_ok() {
-    // 1. Spin up infrastructure
     let ctx = setup().await;
 
-    // 2. Create App State
     let redis_conn = ctx
         .redis_client
         .get_multiplexed_async_connection()
@@ -66,10 +66,6 @@ async fn test_create_and_login_ok() {
     };
 
     let cloned_state = state.clone();
-
-    tokio::spawn(async move {
-        ticket_z::start_cache_updater(cloned_state);
-    });
 
     let app = ticket_z::make_router(state);
     let server = TestServer::new(app).unwrap();
@@ -98,10 +94,8 @@ async fn test_create_and_login_ok() {
 
 #[tokio::test]
 async fn test_create_and_login_fail() {
-    // 1. Spin up infrastructure
     let ctx = setup().await;
 
-    // 2. Create App State
     let redis_conn = ctx
         .redis_client
         .get_multiplexed_async_connection()
@@ -112,12 +106,6 @@ async fn test_create_and_login_fail() {
         redis_c: redis_conn,
         jwt_secret: "test-secret".to_string(),
     };
-
-    let cloned_state = state.clone();
-
-    tokio::spawn(async move {
-        ticket_z::start_cache_updater(cloned_state);
-    });
 
     let app = ticket_z::make_router(state);
     let server = TestServer::new(app).unwrap();
@@ -144,11 +132,9 @@ async fn test_create_and_login_fail() {
 }
 
 #[tokio::test]
-async fn test_create_and_get_ticket_ok() {
-    // 1. Spin up infrastructure
+async fn test_ticket_lifecycle_ok() {
     let ctx = setup().await;
 
-    // 2. Create App State
     let redis_conn = ctx
         .redis_client
         .get_multiplexed_async_connection()
@@ -159,12 +145,6 @@ async fn test_create_and_get_ticket_ok() {
         redis_c: redis_conn,
         jwt_secret: "test-secret".to_string(),
     };
-
-    let cloned_state = state.clone();
-
-    tokio::spawn(async move {
-        ticket_z::start_cache_updater(cloned_state);
-    });
 
     let app = ticket_z::make_router(state);
     let server = TestServer::new(app).unwrap();
@@ -190,9 +170,9 @@ async fn test_create_and_get_ticket_ok() {
     response.assert_status(StatusCode::OK);
     // inspect headers
     let token: String = response.json();
-
     println!("{}", token);
 
+    // Create
     response = server
         .post(&"/tickets")
         .add_header(AUTHORIZATION, format!("Bearer {}", token))
@@ -207,7 +187,7 @@ async fn test_create_and_get_ticket_ok() {
     let created_ticket: serde_json::Value = response.json();
     let id = created_ticket.get("id").unwrap().as_i64().unwrap();
 
-    let response = server
+    response = server
         .get(format!("/tickets/{}", id).as_ref())
         .add_header(AUTHORIZATION, format!("Bearer {}", token))
         .await;
@@ -216,14 +196,50 @@ async fn test_create_and_get_ticket_ok() {
 
     let fetched_ticket: serde_json::Value = response.json();
     assert_eq!(fetched_ticket["title"], "Integration Test");
+
+    // Update title
+    response = server
+        .patch(&format!("/tickets/{}", id))
+        .add_header(AUTHORIZATION, format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "id": id,
+            "title": "updated title",
+        }))
+        .await;
+
+    response.assert_status_ok();
+    let fetched_ticket = response.json::<TicketRow>();
+    assert_eq!(fetched_ticket.title, "updated title");
+    assert_eq!(fetched_ticket.description, "Testing with Docker");
+
+    // Update description
+    response = server
+        .patch(&format!("/tickets/{}", id))
+        .add_header(AUTHORIZATION, format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "id": id,
+            "description": "updated description",
+        }))
+        .await;
+
+    response.assert_status_ok();
+    let fetched_ticket = response.json::<TicketRow>();
+    assert_eq!(fetched_ticket.title, "updated title");
+    assert_eq!(fetched_ticket.description, "updated description");
+
+    // check cache updates
+    response = server.get(&format!("/tickets/{}", id)).await;
+    response.assert_status_ok();
+    let fetched_ticket = response.json::<TicketRow>();
+    println!("{:?}", fetched_ticket);
+    assert_eq!(fetched_ticket.title, "updated title");
+    assert_eq!(fetched_ticket.description, "updated description");
 }
 
 #[tokio::test]
 async fn test_create_and_get_ticket_unauth() {
-    // 1. Spin up infrastructure
     let ctx = setup().await;
 
-    // 2. Create App State
     let redis_conn = ctx
         .redis_client
         .get_multiplexed_async_connection()
@@ -235,40 +251,11 @@ async fn test_create_and_get_ticket_unauth() {
         jwt_secret: "test-secret".to_string(),
     };
 
-    let cloned_state = state.clone();
-
-    tokio::spawn(async move {
-        ticket_z::start_cache_updater(cloned_state);
-    });
-
     let app = ticket_z::make_router(state);
     let server = TestServer::new(app).unwrap();
 
-    let mut response = server
-        .post(&"/users")
-        .json(&serde_json::json!({
-            "username": "me@example.com",
-            "password": "password"
-        }))
-        .await;
-
-    response.assert_status(StatusCode::OK);
-
-    response = server
-        .post(&"/auth/login")
-        .json(&serde_json::json!({
-            "username": "me@example.com",
-            "password": "password"
-        }))
-        .await;
-
-    response.assert_status(StatusCode::OK);
-    // inspect headers
-    let token: String = response.json();
-
-    println!("{}", token);
-
-    response = server
+    // no bearer token passed
+    let response = server
         .post(&"/tickets")
         .json(&serde_json::json!({
             "title": "Integration Test",
@@ -277,96 +264,3 @@ async fn test_create_and_get_ticket_unauth() {
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);
 }
-
-// #[tokio::test]
-// async fn test_update_and_get_ticket() {
-//     let ctx = setup().await;
-
-//     let redis_conn = ctx
-//         .redis_client
-//         .get_multiplexed_async_connection()
-//         .await
-//         .unwrap();
-
-//     let state = AppState {
-//         db: ctx.db_pool.clone(),
-//         redis_c: redis_conn,
-//         jwt_secret: "test-secret".to_string(),
-//     };
-
-//     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-//     let port = listener.local_addr().unwrap().port();
-//     let address = format!("http://127.0.0.1:{}", port);
-
-//     tokio::spawn(async move {
-//         ticket_z::start_cache_updater(state.clone());
-//         ticket_z::start_api(listener, state).await;
-//     });
-
-//     let client = reqwest::Client::new();
-
-//     let response = client
-//         .post(format!("{}/tickets", address))
-//         .json(&serde_json::json!({
-//             "title": "Integration Test",
-//             "description": "Testing with Docker"
-//         }))
-//         .send()
-//         .await
-//         .unwrap();
-
-//     let created_ticket: serde_json::Value = response.json().await.unwrap();
-//     let id = created_ticket.get("id").unwrap().as_i64().unwrap();
-
-//     let response = client
-//         .get(format!("{}/tickets/{}", address, id))
-//         .send()
-//         .await
-//         .unwrap();
-
-//     assert_eq!(response.status(), 200);
-//     let fetched_ticket: serde_json::Value = response.json().await.unwrap();
-//     assert_eq!(fetched_ticket["title"], "Integration Test");
-
-//     let response = client
-//         .patch(format!("{}/tickets/{}", address, id))
-//         .json(&serde_json::json!({
-//             "id": id,
-//             "title": "updated title",
-//         }))
-//         .send()
-//         .await
-//         .unwrap();
-//     assert_eq!(response.status(), 200);
-//     let fetched_ticket: serde_json::Value = response.json().await.unwrap();
-//     assert_eq!(fetched_ticket["title"], "updated title");
-//     assert_eq!(fetched_ticket["description"], "Testing with Docker");
-
-//     let response = client
-//         .patch(format!("{}/tickets/{}", address, id))
-//         .json(&serde_json::json!({
-//             "id": id,
-//             "description": "updated description",
-//         }))
-//         .send()
-//         .await
-//         .unwrap();
-//     assert_eq!(response.status(), 200);
-//     let fetched_ticket: serde_json::Value = response.json().await.unwrap();
-//     assert_eq!(fetched_ticket["title"], "updated title");
-//     assert_eq!(fetched_ticket["description"], "updated description");
-
-//     tokio::time::sleep(Duration::from_secs(2)).await;
-
-//     let response = client
-//         .get(format!("{}/tickets/{}", address, id))
-//         .send()
-//         .await
-//         .unwrap();
-
-//     assert_eq!(response.status(), 200);
-//     let fetched_ticket: serde_json::Value = response.json().await.unwrap();
-//     println!("{}", fetched_ticket);
-//     assert_eq!(fetched_ticket["title"], "updated title");
-//     assert_eq!(fetched_ticket["description"], "updated description");
-// }

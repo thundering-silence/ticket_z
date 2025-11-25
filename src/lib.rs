@@ -12,7 +12,7 @@ use axum::{
 };
 use bcrypt::DEFAULT_COST;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use redis::AsyncCommands;
+use redis::{aio::MultiplexedConnection, AsyncCommands};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgListener, FromRow, PgPool};
@@ -36,7 +36,7 @@ pub struct Ticket {
     pub description: String,
 }
 
-#[derive(Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct TicketRow {
     pub id: i64,
     pub title: String,
@@ -197,17 +197,6 @@ fn private_router(state: AppState) -> Router<AppState> {
         .layer(Extension(state))
 }
 
-/*
-cache updater is a background task that updates redis based on notifications from the db
-*/
-pub fn start_cache_updater(state: AppState) {
-    let worker_pool = state.db;
-    let worker_redis = state.redis_c;
-    tokio::spawn(async move {
-        cache_updater(worker_pool, worker_redis).await;
-    });
-}
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -249,51 +238,10 @@ pub async fn start_api(listener: TcpListener, state: AppState) -> () {
         .unwrap();
 }
 
-pub async fn cache_updater(pool: PgPool, mut redis_c: redis::aio::MultiplexedConnection) {
-    println!(">> Background Listener Started");
-    let mut listener = PgListener::connect_with(&pool).await.unwrap();
-    listener.listen("ticket_updates").await.unwrap();
-
-    loop {
-        match listener.recv().await {
-            Ok(notification) => {
-                let payload = notification.payload();
-                // Use serde_json to inspect the payload without assuming a shape yet
-                let v: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-
-                if let Some(id) = v.get("id").and_then(|id| id.as_i64()) {
-                    let cache_key = format!("ticket:{}", id);
-
-                    println!("received payload: {}", payload);
-
-                    if v.get("overflow").is_some() {
-                        // if "overflow" fetch from db
-                        let ticket =
-                            sqlx::query_as::<_, TicketRow>("SELECT * FROM tickets WHERE id = $1")
-                                .bind(id)
-                                .fetch_one(&pool)
-                                .await;
-
-                        if let Ok(t) = ticket {
-                            if let Ok(json) = serde_json::to_string(&t) {
-                                let res: Result<bool, redis::RedisError> =
-                                    redis_c.set_ex(&cache_key, &json, 60).await;
-                                if let Err(res) = res {
-                                    eprintln!("failed to update redis {}", res);
-                                }
-                            }
-                        }
-                    } else {
-                        let res: Result<bool, redis::RedisError> =
-                            redis_c.set_ex(&cache_key, payload, 60).await;
-                        if let Err(res) = res {
-                            eprintln!("failed to update redis {}", res);
-                        }
-                    }
-                }
-            }
-            Err(e) => println!("Listener Error: {}", e),
-        }
+async fn update_cache(mut redis_c: MultiplexedConnection, k: String, v: String) {
+    let res: Result<bool, redis::RedisError> = redis_c.set_ex(k, v, 60).await;
+    if let Err(res) = res {
+        eprintln!("failed to update redis {}", res);
     }
 }
 
@@ -317,6 +265,13 @@ async fn create_ticket(
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;
+
+    update_cache(
+        state.redis_c,
+        format!("ticket:{}", result.id),
+        serde_json::json!(result).to_string(),
+    )
+    .await;
 
     Ok(Json(result))
 }
@@ -384,7 +339,15 @@ async fn update_ticket(
         .await?;
 
     match result {
-        Some(t) => Ok(Json(t)),
+        Some(t) => {
+            update_cache(
+                state.redis_c,
+                format!("ticket:{}", t.id),
+                serde_json::json!(t).to_string(),
+            )
+            .await;
+            Ok(Json(t))
+        }
         None => Err(AppError::NotFound(id)),
     }
 }

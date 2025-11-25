@@ -2,7 +2,7 @@ use dotenv::dotenv;
 use sqlx::PgPool;
 use std::env;
 use std::net::SocketAddr;
-use ticket_z::{start_api, start_cache_updater, AppState};
+use ticket_z::{start_api, AppState};
 
 #[tokio::main]
 async fn main() {
@@ -34,7 +34,6 @@ async fn main() {
         jwt_secret: env::var("JWT_SECRET").unwrap(),
     };
 
-    start_cache_updater(state.clone());
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     start_api(listener, state).await;
